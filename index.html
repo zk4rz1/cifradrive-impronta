@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CifraDrive Web - impronta o PIN</title>
+<style>
+  :root { color-scheme: light; }
+  body { margin: 0; font-family: "Segoe UI", Roboto, Arial, sans-serif; background: #f8fafd; color: #1f1f1f; display: grid; place-items: center; min-height: 100vh; }
+  main { background: #fff; border-radius: 24px; box-shadow: 0 1px 3px rgba(0,0,0,.15), 0 4px 8px 3px rgba(0,0,0,.08); padding: 28px; width: min(420px, calc(100vw - 32px)); box-sizing: border-box; }
+  h1 { font-size: 20px; font-weight: 500; margin: 0 0 16px; }
+  p { line-height: 1.5; color: #444746; margin: 8px 0; }
+  .origine { font-family: Consolas, monospace; font-size: 12px; word-break: break-all; color: #747775; }
+  .errore { color: #b3261e; }
+  .pulsanti { display: flex; gap: 8px; justify-content: flex-end; margin-top: 24px; flex-wrap: wrap; }
+  button { font: inherit; height: 40px; padding: 0 20px; border-radius: 20px; border: 1px solid #747775; background: #fff; color: #0b57d0; cursor: pointer; font-weight: 500; }
+  button.pieno { background: #0b57d0; border-color: #0b57d0; color: #fff; }
+</style>
+</head>
+<body>
+<main>
+  <h1>CifraDrive Web</h1>
+  <p id="testo">In attesa di CifraDrive Web…</p>
+  <p class="origine" id="origine"></p>
+  <div class="pulsanti">
+    <button id="annulla">Annulla</button>
+    <button id="ok" class="pieno" hidden>Continua con impronta o PIN</button>
+  </div>
+</main>
+<script>
+// «Porta dell'impronta» di CifraDrive Web (/work/CifraDrive/web/porta/index.html).
+//
+// La pagina di CifraDrive Web gira dentro il riquadro di Google Apps Script, dove il browser non permette
+// WebAuthn. CifraDrive Web apre allora questa pagina in una finestra a parte: qui, dopo l'impronta o il
+// PIN, l'autenticatore del dispositivo ricava un segreto di 32 byte (estensione PRF di WebAuthn), che
+// torna SOLO alla finestra che ha aperto questa pagina. Il segreto dipende anche dall'origine di chi
+// chiede (entra nel «sale»): un'altra pagina che aprisse questa porta otterrebbe un segreto diverso e
+// inutile. Questa pagina non conserva niente e non parla con nessun server.
+'use strict';
+(function () {
+  const $ = id => document.getElementById(id);
+  const enc = new TextEncoder();
+  const b64 = b => btoa(String.fromCharCode.apply(null, b));
+  const da64 = t => Uint8Array.from(atob(t), c => c.charCodeAt(0));
+  const caso = n => crypto.getRandomValues(new Uint8Array(n));
+  const testo = (t, errore) => { $('testo').textContent = t; $('testo').className = errore ? 'errore' : ''; };
+  const opener = window.opener;
+  let richiesta = null, origine = null;
+
+  if (!opener) { testo('Questa pagina si apre da CifraDrive Web, quando chiede l\'impronta o il PIN.'); $('annulla').hidden = true; return; }
+  if (!window.PublicKeyCredential) { testo('Questo browser non supporta impronta e PIN (WebAuthn).', true); }
+
+  window.addEventListener('message', e => {
+    if (e.source !== opener || richiesta || !e.data || e.data.tipo !== 'richiesta') return;
+    richiesta = e.data;
+    origine = e.origin;
+    const nome = String(richiesta.nome || 'la chiave').slice(0, 80);
+    testo(richiesta.azione === 'crea' ? `Proteggere «${nome}» con l'impronta o il PIN di questo dispositivo?`
+      : `Sbloccare «${nome}» con l'impronta o il PIN?`);
+    $('origine').textContent = 'Chiesto da: ' + origine;
+    $('ok').hidden = false;
+    $('ok').focus();
+  });
+  opener.postMessage({ tipo: 'pronta' }, '*');      // niente di segreto: solo «sono pronta»
+
+  function rispondi(dati) { opener.postMessage(dati, origine); }
+
+  $('annulla').addEventListener('click', () => { if (origine) rispondi({ tipo: 'errore', messaggio: 'Annullato.' }); window.close(); });
+  $('ok').addEventListener('click', async () => {
+    $('ok').disabled = true;
+    try {
+      // il sale vero lega il segreto all'origine di chi chiede
+      const saleApp = da64(richiesta.sale);
+      const prefisso = enc.encode('CifraDrive-porta-impronta-1|' + origine + '|');
+      const unito = new Uint8Array(prefisso.length + saleApp.length);
+      unito.set(prefisso);
+      unito.set(saleApp, prefisso.length);
+      const sale = new Uint8Array(await crypto.subtle.digest('SHA-256', unito));
+      let cred = richiesta.cred ? da64(richiesta.cred) : null;
+      if (richiesta.azione === 'crea') {
+        const nome = 'CifraDrive Web - ' + String(richiesta.nome || '').slice(0, 60);
+        const c = await navigator.credentials.create({ publicKey: {
+          rp: { name: 'CifraDrive Web' }, user: { id: caso(16), name: nome, displayName: nome }, challenge: caso(32), timeout: 60000,
+          pubKeyCredParams: [{ type: 'public-key', alg: -7 }, { type: 'public-key', alg: -257 }],
+          authenticatorSelection: { userVerification: 'required', residentKey: 'discouraged' }, extensions: { prf: {} } } });
+        const ext = (c.getClientExtensionResults() || {}).prf;
+        if (ext && ext.enabled === false) throw new Error('Questo dispositivo non sa ricavare una chiave dall\'impronta o dal PIN (manca l\'estensione PRF).');
+        cred = new Uint8Array(c.rawId);
+      }
+      const a = await navigator.credentials.get({ publicKey: { challenge: caso(32), allowCredentials: [{ type: 'public-key', id: cred }],
+        userVerification: 'required', timeout: 60000, extensions: { prf: { eval: { first: sale } } } } });
+      const r = (a.getClientExtensionResults() || {}).prf;
+      if (!r || !r.results || !r.results.first) throw new Error('Questo dispositivo non sa ricavare una chiave dall\'impronta o dal PIN (manca l\'estensione PRF).');
+      rispondi({ tipo: 'risultato', prf: b64(new Uint8Array(r.results.first)), cred: b64(cred) });
+      testo('Fatto. Questa finestra si chiude.');
+      setTimeout(() => window.close(), 300);
+    } catch (e) {
+      const m = e && e.name === 'NotAllowedError' ? 'Annullato o scaduto.' : String((e && e.message) || e);
+      rispondi({ tipo: 'errore', messaggio: m });
+      testo(m, true);
+      $('ok').disabled = false;
+    }
+  });
+})();
+</script>
+</body>
+</html>
